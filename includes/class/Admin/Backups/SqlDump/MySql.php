@@ -1,296 +1,297 @@
 <?php
 
+/**
+ * Incremental MySQL dump into a single gzip file.
+ *
+ * The dump is produced in several short steps (each limited by a time budget),
+ * because WP Engine terminates web requests (including wp-cron) after ~60 s.
+ * Progress is kept in a state array that the caller persists between steps.
+ *
+ * Every step appends a new gzip member to the same .sql.gz file. A file made of
+ * concatenated gzip members is a valid gzip file: gunzip, zcat and phpMyAdmin
+ * read it as one stream.
+ *
+ * String values are exported via MySQL HEX(), so PHP never touches the raw
+ * bytes and serialized data (Beaver Builder, ACF, etc.) can't be corrupted.
+ * Large tables are read with a cursor on the integer primary key
+ * (WHERE pk > last ORDER BY pk), so speed doesn't degrade on big tables
+ * the way LIMIT offset does.
+ */
 class MySql
 {
-    public $fp;
-    var $backup_filename;
-    var $errors           = array();
+    /** Rows per SELECT / INSERT statement */
+    const ROWS_PER_BATCH = 200;
 
-    function __construct() {
-        global $table_prefix, $wpdb;
+    public $errors = [];
 
-        $table_prefix = ( isset( $table_prefix ) ) ? $table_prefix : $wpdb->prefix;
+    /** @var resource|null gz file handle for the current step */
+    private $gz = null;
 
-        // Use timestamp in filename to avoid double-prefix issue (e.g. wp_dbname_wp_.sql)
-        $this->backup_filename = DB_NAME . "_" . date('Y-m-d_H-i-s') . ".sql";
+    /**
+     * Creates the initial dump state.
+     *
+     * @param string $file Absolute path of the .sql.gz file
+     */
+    public function init_state(string $file): array {
+        return [
+            'file'           => $file,
+            'tables'         => $this->get_tables(),
+            'table_index'    => 0,
+            'table_started'  => false,
+            'pk'             => null,   // integer primary key column, or null for OFFSET mode
+            'last_pk'        => null,
+            'offset'         => 0,
+            'header_written' => false,
+            'done'           => false,
+            'rows'           => 0,
+        ];
     }
 
     /**
-     * Backup a single table.
-     *
-     * String values are exported via MySQL's HEX() function so that PHP never
-     * touches the raw bytes - no escaping, no substitution, no risk of
-     * corrupting serialized data (Beaver Builder, ACF, Elementor, etc.).
-     * MySQL's 0x<hex> literal is standard SQL and restores the exact byte
-     * sequence on import regardless of content.
-     *
-     * NULL  > SQL NULL
-     * ''    > ''
-     * other > 0x<hex from MySQL HEX()>
-     *
-     * Rows are grouped into a single INSERT ... VALUES (...), (...) per batch
-     * (100 rows) - same approach as phpMyAdmin, reducing statement count and
-     * file size compared to one INSERT per row.
+     * Runs one dump step until the deadline. Returns the updated state.
+     * Check $state['done'] and $this->errors after the call.
      */
-    function backup_table( $table, $segment = 'none' ) {
+    public function dump_step(array $state, float $deadline): array {
+        $this->gz = @gzopen($state['file'], 'ab6');
+        if (!$this->gz) {
+            $this->error('Could not open the dump file for writing: ' . $state['file']);
+            return $state;
+        }
+
+        if (!$state['header_written']) {
+            $this->write_header();
+            $state['header_written'] = true;
+        }
+
+        // At least one batch per step, even if the deadline has already passed
+        while ($state['table_index'] < count($state['tables'])) {
+            $table = $state['tables'][$state['table_index']];
+
+            if (!$state['table_started']) {
+                $state['pk']            = $this->get_int_primary_key($table);
+                $state['last_pk']       = null;
+                $state['offset']        = 0;
+                $state['table_started'] = true;
+
+                if (!$this->write_structure($table)) {
+                    // Table vanished or can't be read: skip it, keep the rest of the dump
+                    $state = $this->next_table($state, $table);
+                    continue;
+                }
+            }
+
+            $finished = $this->dump_rows($table, $state, $deadline);
+
+            if (!empty($this->errors)) {
+                break;
+            }
+
+            if ($finished) {
+                $state = $this->next_table($state, $table);
+            }
+
+            if (microtime(true) >= $deadline) {
+                break;
+            }
+        }
+
+        if (empty($this->errors) && $state['table_index'] >= count($state['tables'])) {
+            $this->write("\nSET FOREIGN_KEY_CHECKS=1;\n");
+            $state['done'] = true;
+        }
+
+        gzclose($this->gz);
+        $this->gz = null;
+
+        return $state;
+    }
+
+    /**
+     * Dumps batches of rows until the table is finished or the deadline is hit.
+     * Returns true when the table is finished.
+     */
+    private function dump_rows(string $table, array &$state, float $deadline): bool {
         global $wpdb;
 
-        // ----------------------------------------------------------------
-        // Table structure
-        // ----------------------------------------------------------------
-        $columns = $wpdb->get_results( "SHOW COLUMNS FROM `$table`", ARRAY_A );
-        if ( ! $columns ) {
-            $this->error( __( 'Error getting table details', 'wp-db-backup' ) . ": $table" );
+        [$select_sql, $col_types] = $this->get_select($table);
+        if ($select_sql === null) {
+            $this->error("Error getting columns of $table");
+            return true;
+        }
+
+        $q_table = $this->backquote($table);
+
+        do {
+            if ($state['pk'] !== null) {
+                $q_pk  = $this->backquote($state['pk']);
+                $where = $state['last_pk'] !== null ? 'WHERE ' . $q_pk . ' > ' . (int) $state['last_pk'] : '';
+                $sql   = "SELECT {$select_sql} FROM {$q_table} {$where} ORDER BY {$q_pk} LIMIT " . self::ROWS_PER_BATCH;
+            } else {
+                $sql = "SELECT {$select_sql} FROM {$q_table} LIMIT " . (int) $state['offset'] . ', ' . self::ROWS_PER_BATCH;
+            }
+
+            $rows = $wpdb->get_results($sql, ARRAY_A);
+
+            if ($wpdb->last_error) {
+                $this->error("Error reading $table: " . $wpdb->last_error);
+                return true;
+            }
+
+            if (empty($rows)) {
+                return true;
+            }
+
+            $groups = [];
+            foreach ($rows as $row) {
+                $values = [];
+                foreach ($row as $key => $raw) {
+                    if ($raw === null) {
+                        $values[] = 'NULL';
+                    } elseif ($col_types[$key] === 'int') {
+                        $values[] = $raw === '' ? 'NULL' : (string) $raw;
+                    } elseif ($raw === '') {
+                        $values[] = "''";
+                    } else {
+                        $values[] = '0x' . $raw;
+                    }
+                }
+                $groups[] = '(' . implode(', ', $values) . ')';
+            }
+
+            $this->write('INSERT INTO ' . $q_table . " VALUES\n" . implode(",\n", $groups) . ";\n");
+
+            $count = count($rows);
+            $state['rows'] += $count;
+
+            if ($state['pk'] !== null) {
+                $state['last_pk'] = $rows[$count - 1][$state['pk']];
+            } else {
+                $state['offset'] += $count;
+            }
+
+            if ($count < self::ROWS_PER_BATCH) {
+                return true;
+            }
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
+    private function next_table(array $state, string $table): array {
+        $this->write("\n# End of data contents of table " . $this->backquote($table) . "\n");
+        $this->write("# --------------------------------------------------------\n\n");
+
+        $state['table_index']++;
+        $state['table_started'] = false;
+        $state['pk']            = null;
+        $state['last_pk']       = null;
+        $state['offset']        = 0;
+
+        return $state;
+    }
+
+    private function write_header(): void {
+        $this->write("# WordPress MySQL database backup\n");
+        $this->write("#\n");
+        $this->write('# Generated: ' . gmdate('l j. F Y H:i') . " UTC\n");
+        $this->write('# Database: ' . $this->backquote(DB_NAME) . "\n");
+        $this->write("# --------------------------------------------------------\n\n");
+        // Keep rows with id = 0 as they are instead of assigning a new auto-increment value
+        $this->write("SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n");
+        // Tables with FOREIGN KEY constraints can be created in any order
+        $this->write("SET FOREIGN_KEY_CHECKS=0;\n\n");
+    }
+
+    private function write_structure(string $table): bool {
+        global $wpdb;
+
+        $create = $wpdb->get_row('SHOW CREATE TABLE ' . $this->backquote($table), ARRAY_N);
+        if (empty($create[1])) {
+            $this->write("#\n# Skipped table $table: SHOW CREATE TABLE failed\n#\n");
+            error_log("MySql: SHOW CREATE TABLE failed for $table, skipping");
             return false;
         }
 
-        // Build per-column type map and SELECT list
-        $col_types    = array();  // 'int' | 'str'
-        $select_parts = array();
-
-        foreach ( $columns as $col ) {
-            $name = $col['Field'];
-            $type = strtolower( $col['Type'] );
-
-            $is_int = (
-                strpos( $type, 'tinyint' )   === 0 ||
-                strpos( $type, 'smallint' )  === 0 ||
-                strpos( $type, 'mediumint' ) === 0 ||
-                strpos( $type, 'int' )       === 0 ||
-                strpos( $type, 'bigint' )    === 0
-            );
-
-            $col_types[ $name ] = $is_int ? 'int' : 'str';
-
-            // Integer columns: select as-is; string/blob columns: HEX() on MySQL side
-            $select_parts[] = $is_int
-                ? '`' . $name . '`'
-                : 'HEX(`' . $name . '`) AS `' . $name . '`';
-        }
-
-        $select_sql = implode( ', ', $select_parts );
-
-        if ( ( $segment == 'none' ) || ( $segment == 0 ) ) {
-            $this->stow( "\n\n" );
-            $this->stow( "#\n" );
-            $this->stow( '# ' . sprintf( __( 'Delete any existing table %s', 'wp-db-backup' ), $this->backquote( $table ) ) . "\n" );
-            $this->stow( "#\n\n" );
-            $this->stow( 'DROP TABLE IF EXISTS ' . $this->backquote( $table ) . ";\n" );
-
-            $this->stow( "\n\n" );
-            $this->stow( "#\n" );
-            $this->stow( '# ' . sprintf( __( 'Table structure of table %s', 'wp-db-backup' ), $this->backquote( $table ) ) . "\n" );
-            $this->stow( "#\n\n" );
-
-            $create_table = $wpdb->get_results( "SHOW CREATE TABLE `$table`", ARRAY_N );
-            if ( false === $create_table ) {
-                $err_msg = sprintf( __( 'Error with SHOW CREATE TABLE for %s.', 'wp-db-backup' ), $table );
-                $this->error( $err_msg );
-                $this->stow( "#\n# $err_msg\n#\n" );
-            } else {
-                $this->stow( $create_table[0][1] . ";\n" );
-            }
-
-            $this->stow( "\n\n" );
-            $this->stow( "#\n" );
-            $this->stow( '# ' . sprintf( __( 'Data contents of table %s', 'wp-db-backup' ), $this->backquote( $table ) ) . "\n" );
-            $this->stow( "#\n\n" );
-        }
-
-        // ----------------------------------------------------------------
-        // Table data
-        // ----------------------------------------------------------------
-        if ( ( $segment == 'none' ) || ( $segment >= 0 ) ) {
-
-            $row_inc = 100; // fetch and group 100 rows per INSERT statement
-
-            if ( $segment == 'none' ) {
-                $row_start = 0;
-            } else {
-                $row_start = $segment * $row_inc;
-            }
-
-            do {
-                if ( ! ini_get( 'safe_mode' ) ) {
-                    @set_time_limit( 15 * 60 );
-                }
-
-                $table_data = $wpdb->get_results(
-                    "SELECT {$select_sql} FROM `$table` LIMIT {$row_start}, {$row_inc}",
-                    ARRAY_A
-                );
-
-                if ( empty( $table_data ) ) break;
-
-                $insert_header = 'INSERT INTO ' . $this->backquote( $table ) . ' VALUES';
-                $value_groups  = array();
-
-                foreach ( $table_data as $row ) {
-                    $values = array();
-
-                    foreach ( $row as $key => $raw ) {
-                        if ( $col_types[ $key ] === 'int' ) {
-                            // Integer column - selected as-is from MySQL
-                            if ( $raw === null || $raw === '' ) {
-                                $values[] = 'NULL';
-                            } else {
-                                $values[] = (string)(int) $raw;
-                            }
-                        } else {
-                            // String/blob column - MySQL returned HEX() value
-                            // HEX(NULL) > NULL, HEX('') > '' (empty string)
-                            if ( $raw === null ) {
-                                $values[] = 'NULL';
-                            } elseif ( $raw === '' ) {
-                                // Empty string: HEX('') returns empty string in MySQL
-                                $values[] = "''";
-                            } else {
-                                // Non-empty: raw is already the hex digits from MySQL HEX()
-                                // Prepend 0x - MySQL restores exact bytes on import
-                                $values[] = '0x' . $raw;
-                            }
-                        }
-                    }
-
-                    $value_groups[] = '(' . implode( ', ', $values ) . ')';
-                }
-
-                if ( ! empty( $value_groups ) ) {
-                    $this->stow(
-                        $insert_header . "\n" .
-                        implode( ",\n", $value_groups ) .
-                        ";\n"
-                    );
-                }
-
-                $row_start += $row_inc;
-
-            } while ( count( $table_data ) === $row_inc );
-        }
-
-        if ( ( $segment == 'none' ) || ( $segment < 0 ) ) {
-            $this->stow( "\n" );
-            $this->stow( "#\n" );
-            $this->stow( '# ' . sprintf( __( 'End of data contents of table %s', 'wp-db-backup' ), $this->backquote( $table ) ) . "\n" );
-            $this->stow( "# --------------------------------------------------------\n\n" );
-        }
-    }
-
-    /**
-     * Add backquotes to tables and db-names in SQL queries.
-     */
-    function backquote( $a_name ) {
-        if ( ! empty( $a_name ) && $a_name != '*' ) {
-            if ( is_array( $a_name ) ) {
-                return array_map( fn($val) => '`' . $val . '`', $a_name );
-            }
-            return '`' . $a_name . '`';
-        }
-        return $a_name;
-    }
-
-    function open( $filename = '', $mode = 'w' ) {
-        if ( '' == $filename ) return false;
-        return @fopen( $filename, $mode );
-    }
-
-    function close( $fp ) {
-        fclose( $fp );
-    }
-
-    function error( $args = array() ) {
-        if ( is_string( $args ) ) {
-            $args = array( 'msg' => $args );
-        }
-
-        $args = array_merge(
-            array( 'loc' => 'main', 'kind' => 'warn', 'msg' => '' ),
-            $args
-        );
-
-        $this->errors[ $args['kind'] ][] = $args['msg'];
-
-        if ( 'fatal' == $args['kind'] || 'frame' == $args['loc'] ) {
-            $this->error_display( $args['loc'] );
-        }
+        $this->write("# --------------------------------------------------------\n");
+        $this->write('# Table: ' . $this->backquote($table) . "\n");
+        $this->write("# --------------------------------------------------------\n\n");
+        $this->write('DROP TABLE IF EXISTS ' . $this->backquote($table) . ";\n");
+        $this->write($create[1] . ";\n\n");
 
         return true;
     }
 
-    function db_backup( $core_tables, $backup_dir = '' ) {
-        error_log("==== Everneu plugin log ====");
-        error_log("==== MySQL db_backup ====");
-
+    /**
+     * SELECT list (integers as is, everything else as HEX) and column type map.
+     */
+    private function get_select(string $table): array {
         global $wpdb;
 
-        if ( empty( $backup_dir ) ) {
-            $backup_dir = $_SERVER['DOCUMENT_ROOT'] . '/wp-content/';
+        $columns = $wpdb->get_results('SHOW COLUMNS FROM ' . $this->backquote($table), ARRAY_A);
+        if (!$columns) {
+            return [null, []];
         }
 
-        $backup_dir = rtrim( $backup_dir, '/' ) . '/';
+        $types = [];
+        $parts = [];
+        foreach ($columns as $col) {
+            $name   = $col['Field'];
+            $is_int = $this->is_int_type($col['Type']);
 
-        if ( is_writable( $backup_dir ) ) {
-            $this->fp = $this->open( $backup_dir . $this->backup_filename );
-            if ( ! $this->fp ) {
-                $this->error( __( 'Could not open the backup file for writing!', 'wp-db-backup' ) );
-                error_log( 'MySql db_backup: failed to open file - ' . $backup_dir . $this->backup_filename );
-                error_log("==== End Everneu plugin log ====");
-                return false;
-            }
-        } else {
-            $this->error( __( 'The backup directory is not writeable!', 'wp-db-backup' ) );
-            error_log( 'MySql db_backup: directory not writable - ' . $backup_dir );
-            error_log("==== End Everneu plugin log ====");
-            return false;
+            $types[$name] = $is_int ? 'int' : 'str';
+            $parts[]      = $is_int
+                ? $this->backquote($name)
+                : 'HEX(' . $this->backquote($name) . ') AS ' . $this->backquote($name);
         }
 
-        $this->stow( '# ' . __( 'WordPress MySQL database backup', 'wp-db-backup' ) . "\n" );
-        $this->stow( "#\n" );
-        $this->stow( '# ' . sprintf( __( 'Generated: %s', 'wp-db-backup' ), date( 'l j. F Y H:i T' ) ) . "\n" );
-        $this->stow( '# ' . sprintf( __( 'Hostname: %s', 'wp-db-backup' ), DB_HOST ) . "\n" );
-        $this->stow( '# ' . sprintf( __( 'Database: %s', 'wp-db-backup' ), $this->backquote( DB_NAME ) ) . "\n" );
-        $this->stow( "# --------------------------------------------------------\n\n" );
-
-        // Disable foreign key checks so that tables with FOREIGN KEY constraints
-        // (e.g. Rank Math map_variations > maps) can be created in any order.
-        $this->stow( "SET FOREIGN_KEY_CHECKS=0;\n\n" );
-
-        foreach ( $core_tables as $table ) {
-            if ( ! ini_get( 'safe_mode' ) ) {
-                @set_time_limit( 15 * 60 );
-            }
-            $this->stow( "# --------------------------------------------------------\n" );
-            $this->stow( '# ' . sprintf( __( 'Table: %s', 'wp-db-backup' ), $this->backquote( $table ) ) . "\n" );
-            $this->stow( "# --------------------------------------------------------\n" );
-            $this->backup_table( $table );
-        }
-
-        $this->stow( "\nSET FOREIGN_KEY_CHECKS=1;\n" );
-
-        $this->close( $this->fp );
-
-        if ( count( $this->errors ) ) {
-            error_log( 'MySql db_backup: completed with errors - ' . print_r( $this->errors, true ) );
-            error_log("==== End Everneu plugin log ====");
-            return false;
-        }
-
-        return $this->backup_filename;
+        return [implode(', ', $parts), $types];
     }
 
-    function stow( $query_line ) {
-        if ( false === @fwrite( $this->fp, $query_line ) ) {
-            $this->error(
-                __( 'There was an error writing a line to the backup script:', 'wp-db-backup' ) .
-                '  ' . $query_line . '  ' . $php_errormsg
-            );
-        }
-    }
-
-    function get_tables() {
+    /**
+     * Returns the primary key column if the key is a single integer column, otherwise null.
+     */
+    private function get_int_primary_key(string $table): ?string {
         global $wpdb;
-        $all_tables = $wpdb->get_results( 'SHOW TABLES', ARRAY_N );
-        return array_map( fn($a) => $a[0], $all_tables );
+
+        $keys = $wpdb->get_results('SHOW KEYS FROM ' . $this->backquote($table) . " WHERE Key_name = 'PRIMARY'", ARRAY_A);
+        if (!$keys || count($keys) !== 1) {
+            return null;
+        }
+
+        $column = $keys[0]['Column_name'];
+        $info   = $wpdb->get_row(
+            $wpdb->prepare('SHOW COLUMNS FROM ' . $this->backquote($table) . ' LIKE %s', $column),
+            ARRAY_A
+        );
+
+        return ($info && $this->is_int_type($info['Type'])) ? $column : null;
     }
 
+    private function is_int_type(string $type): bool {
+        return (bool) preg_match('/^(tiny|small|medium|big)?int\b/i', $type);
+    }
+
+    /**
+     * Base tables only: views can't be restored with INSERT.
+     */
+    public function get_tables(): array {
+        global $wpdb;
+
+        $rows = $wpdb->get_results("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'", ARRAY_N);
+        return array_map(fn($r) => $r[0], $rows ?: []);
+    }
+
+    private function write(string $data): void {
+        if ($this->gz && !@gzwrite($this->gz, $data)) {
+            $this->error('Error writing to the dump file');
+        }
+    }
+
+    public function backquote(string $name): string {
+        return '`' . str_replace('`', '``', $name) . '`';
+    }
+
+    private function error(string $msg): void {
+        $this->errors[] = $msg;
+    }
 }

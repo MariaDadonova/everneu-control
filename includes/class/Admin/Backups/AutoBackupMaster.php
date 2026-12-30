@@ -19,11 +19,16 @@ require_once ABSPATH . 'wp-admin/includes/class-pclzip.php';
  *
  * Backup flow:
  *   Step 1 (initBackup)         - Create temp directory
- *   Step 2 (stepDumpDb)         - Generate SQL dump via MySql class
- *   Step 3 (stepArchiveDb)      - Zip SQL dump into db_backup.zip
- *   Step 4 (stepArchiveFolders) - Zip wp-content subdirs and root files directly from WP_CONTENT_DIR
- *   Step 5 (stepUploadDropbox)  - Upload all archives and metadata.json to Dropbox
+ *   Step 2 (stepDumpDb)         - Write db_backup.sql.gz in time-limited parts (repeats)
+ *   Step 3 (stepArchiveDb)      - Register db_backup.sql.gz in the archive list
+ *   Step 4 (stepProcessQueue)   - For each item: upload the DB dump, or zip one chunk of
+ *                                 wp-content/root files, upload it to Dropbox and delete it
+ *                                 locally (repeats; several items per call within a time budget)
+ *   Step 5                      - Upload metadata.json, report the Dropbox link
  *   Step 6 (stepCleanup)        - Delete temp directory and clear saved state
+ *
+ * Only one archive exists locally at a time, so a backup doesn't need free
+ * disk space equal to the size of the site.
  */
 class AutoBackupMaster {
 
@@ -31,6 +36,15 @@ class AutoBackupMaster {
     const STATE_OPTION = 'ev_backup_state';
     const LARGE_FILE_THRESHOLD = 20 * 1024 * 1024;   // 20 MB - chunked upload above this
     const CHUNK_SIZE_LIMIT     = 200 * 1024 * 1024;  // 200 MB per archive chunk
+    const DB_FILENAME          = 'db_backup.sql.gz';
+    /** Seconds of work per dump step; WP Engine kills requests after ~60 s */
+    const DUMP_STEP_SECONDS    = 20;
+    /** Seconds of work per archive/upload step; one item may run longer */
+    const QUEUE_STEP_SECONDS   = 20;
+    /** Upload attempts per file before it is skipped and reported as failed */
+    const UPLOAD_ATTEMPTS      = 3;
+    /** Legacy folder created by old versions on activation */
+    const LEGACY_DIR           = 'backups';
 
     /** @var string Absolute path to the temporary backup directory */
     private $tmp_backup_dir;
@@ -44,10 +58,20 @@ class AutoBackupMaster {
     /** @var array List of site archive filenames (e.g. ['wp-content.zip', 'root_files.zip']) */
     private $file_parts = [];
 
-    private $upload_index = 0;
-
     /** @var array|null Queue of folders and files for archiving */
     private $folders_queue = null;
+
+    /** @var array|null Progress of the incremental DB dump */
+    private $dump = null;
+
+    /** @var string[] Files already uploaded to Dropbox */
+    private $uploaded = [];
+
+    /** @var string[] Files that could not be uploaded */
+    private $failed = [];
+
+    /** @var bool Dropbox folders for this backup are created */
+    private $dropbox_ready = false;
 
     /**
      * Constructor — loads persisted state from wp_options.
@@ -77,8 +101,11 @@ class AutoBackupMaster {
             $this->backup_name    = $state['backup_name']    ?? '';
             $this->db_parts       = $state['db_parts']       ?? [];
             $this->file_parts     = $state['file_parts']     ?? [];
-            $this->upload_index   = $state['upload_index']   ?? 0;
             $this->folders_queue  = $state['folders_queue']  ?? null;
+            $this->dump           = $state['dump']           ?? null;
+            $this->uploaded       = $state['uploaded']       ?? [];
+            $this->failed         = $state['failed']         ?? [];
+            $this->dropbox_ready  = $state['dropbox_ready']  ?? false;
         }
     }
 
@@ -99,8 +126,11 @@ class AutoBackupMaster {
             'backup_name'    => $this->backup_name,
             'db_parts'       => $this->db_parts,
             'file_parts'     => $this->file_parts,
-            'upload_index'   => $this->upload_index,
             'folders_queue'  => $this->folders_queue,
+            'dump'           => $this->dump,
+            'uploaded'       => $this->uploaded,
+            'failed'         => $this->failed,
+            'dropbox_ready'  => $this->dropbox_ready,
             'started_at'     => $started_at,
         ];
 
@@ -136,7 +166,12 @@ class AutoBackupMaster {
         error_log("==== AutoBackupMaster initFoldersQueue ====");
 
         $wp_content_src = WP_CONTENT_DIR;
+
+        // The DB dump is uploaded first, then each archive is created and uploaded in turn
         $queue = [];
+        foreach ($this->db_parts as $db_file) {
+            $queue[] = ['type' => 'file', 'name' => $db_file];
+        }
 
         $subdirs = glob($wp_content_src . '/*', GLOB_ONLYDIR) ?: [];
         foreach ($subdirs as $subdir) {
@@ -218,84 +253,134 @@ class AutoBackupMaster {
     }
 
     /**
-     * Processes ONE item from the queue per call.
-     * Returns 'continue' if there are still elements,
-     * 'done' if the queue is empty (writes metadata.json),
-     * 'error' if state is not found.
+     * Step 4: works through the queue within a time budget.
+     *
+     * Each item goes through two phases, saved in the state, so a request
+     * killed by the host never loses more than the current phase:
+     *   1. archive - zip one chunk (skipped for ready files like the DB dump)
+     *   2. upload  - send it to Dropbox and delete it locally
+     *
+     * Returns 'continue', 'done' or 'error'.
      */
-    public function stepArchiveNextFolder(): string {
+    public function stepProcessQueue(): string {
         error_log("==== Everneu plugin log ====");
-        error_log("==== AutoBackupMaster stepArchiveNextFolder ====");
+        error_log("==== AutoBackupMaster stepProcessQueue ====");
 
-        if (empty($this->tmp_backup_dir)) {
-            error_log("Backup stepArchiveNextFolder: no state found");
+        if (empty($this->tmp_backup_dir) || $this->folders_queue === null) {
+            error_log("Backup stepProcessQueue: no state or queue found");
             error_log("==== End Everneu plugin log ====");
             return 'error';
         }
 
-        if ($this->folders_queue === null) {
-            error_log("Backup stepArchiveNextFolder: queue not initialized");
+        $dropbox = $this->connectDropbox();
+        if (!$dropbox) {
             error_log("==== End Everneu plugin log ====");
             return 'error';
         }
+        [$drops, $access_token] = $dropbox;
 
-        if (empty($this->folders_queue)) {
-            if (!file_exists($this->tmp_backup_dir . '/metadata.json')) {
-                $this->writeMetadata();
+        $deadline = microtime(true) + self::QUEUE_STEP_SECONDS;
+
+        // At least one phase per call, then continue while there is time left
+        do {
+            if (empty($this->folders_queue)) {
+                break;
             }
-            error_log("Backup stepArchiveNextFolder: queue empty, all folders done");
+
+            $item = &$this->folders_queue[0];
+
+            // Phase 1: archive
+            if (!isset($item['zip'])) {
+                $item['zip'] = $this->archiveItem($item);   // filename or '' if nothing to archive
+                $this->saveState();
+
+                if ($item['zip'] === '') {
+                    unset($item);
+                    array_shift($this->folders_queue);
+                    $this->saveState();
+                    continue;
+                }
+
+                if (microtime(true) >= $deadline) {
+                    unset($item);
+                    break;
+                }
+            }
+
+            // Phase 2: upload, then delete the local copy
+            $result = $this->uploadFile($drops, $access_token, $item['zip']);
+
+            if ($result === 'retry') {
+                $item['attempts'] = ($item['attempts'] ?? 0) + 1;
+                if ($item['attempts'] < self::UPLOAD_ATTEMPTS) {
+                    error_log("Backup: upload of {$item['zip']} failed, attempt {$item['attempts']}, will retry");
+                    unset($item);
+                    $this->saveState();
+                    break;
+                }
+                error_log("Backup: upload of {$item['zip']} failed " . self::UPLOAD_ATTEMPTS . " times, skipping");
+                $this->failed[] = $item['zip'];
+            }
+
+            @unlink($this->tmp_backup_dir . '/' . $item['zip']);
+            unset($item);
+            array_shift($this->folders_queue);
+            $this->saveState();
+
+        } while (microtime(true) < $deadline);
+
+        if (!empty($this->folders_queue)) {
+            error_log('Backup stepProcessQueue: ' . count($this->folders_queue) . ' items left, '
+                . count($this->uploaded) . ' files uploaded');
             error_log("==== End Everneu plugin log ====");
-            return 'done';
+            return 'continue';
         }
 
-        $item = array_shift($this->folders_queue);
+        // Step 5: metadata and report
+        $this->writeMetadata();
+        $this->uploadFile($drops, $access_token, 'metadata.json');
+        $this->reportDropboxLink($drops, $access_token);
 
-        if ($item['type'] === 'subdir-chunk') {
-            $this->archiveSubdirChunk($item);
-        } elseif ($item['type'] === 'wpcontent-root') {
-            $this->archiveWpContentRootFiles();
-        } elseif ($item['type'] === 'site-root') {
-            $this->archiveSiteRootFiles();
+        if (!empty($this->failed)) {
+            error_log('Backup: finished with failed uploads - ' . implode(', ', $this->failed));
         }
 
-        $this->saveState();
-
-        if (empty($this->folders_queue)) {
-            $this->writeMetadata();
-            error_log("Backup stepArchiveNextFolder: last item processed, all done");
-            error_log("==== End Everneu plugin log ====");
-            return 'done';
-        }
-
-        return 'continue';
+        error_log('Backup step 5 done: ' . count($this->uploaded) . ' files uploaded');
+        error_log("==== End Everneu plugin log ====");
+        return 'done';
     }
 
     /**
-     * Archives exactly ONE pre-computed chunk of files from a wp-content
-     * subdirectory. Called once per cron step.
+     * Creates the archive for a queue item. Returns its filename,
+     * or '' if there is nothing to archive.
      */
-    private function archiveSubdirChunk(array $item): void {
-        error_log("==== Everneu plugin log ====");
-        error_log("==== AutoBackupMaster archiveSubdirChunk ====");
+    private function archiveItem(array $item): string {
+        switch ($item['type']) {
+            case 'file':
+                return is_file($this->tmp_backup_dir . '/' . $item['name']) ? $item['name'] : '';
+            case 'subdir-chunk':
+                return $this->archiveSubdirChunk($item);
+            case 'wpcontent-root':
+                return $this->archiveWpContentRootFiles();
+            case 'site-root':
+                return $this->archiveSiteRootFiles();
+        }
+        return '';
+    }
 
+    /**
+     * Zips ONE pre-computed chunk of files from a wp-content subdirectory.
+     */
+    private function archiveSubdirChunk(array $item): string {
         $subdir      = $item['subdir'];
         $subdir_name = $item['subdir_name'];
-        $files       = $item['files'];
-        $part        = $item['part'];
-        $total_parts = $item['total_parts'];
 
-        $zip_filename = $total_parts > 1
-            ? 'wp-content_' . $subdir_name . '_part' . $part . '.zip'
+        $zip_filename = $item['total_parts'] > 1
+            ? 'wp-content_' . $subdir_name . '_part' . $item['part'] . '.zip'
             : 'wp-content_' . $subdir_name . '.zip';
 
-        if (in_array($zip_filename, $this->file_parts, true)) {
-            error_log("Backup: already archived, skipping - $zip_filename");
-            error_log("==== End Everneu plugin log ====");
-            return;
-        }
-
         $files_to_add = [];
-        foreach ($files as $f) {
+        foreach ($item['files'] as $f) {
             if (!file_exists($f)) continue;
             $files_to_add[] = [
                 PCLZIP_ATT_FILE_NAME          => $f,
@@ -305,37 +390,33 @@ class AutoBackupMaster {
 
         if (empty($files_to_add)) {
             error_log("Backup: chunk $zip_filename had no existing files, skipping");
-            error_log("==== End Everneu plugin log ====");
-            return;
+            return '';
         }
 
-        $archive = new \PclZip($this->tmp_backup_dir . '/' . $zip_filename);
-        if ($archive->create($files_to_add)) {
-            $this->file_parts[] = $zip_filename;
-            error_log("Backup: archived chunk $zip_filename (" . count($files_to_add) . " files)");
-        } else {
+        $path = $this->tmp_backup_dir . '/' . $zip_filename;
+        @unlink($path);   // leftover of a killed request
+
+        $archive = new \PclZip($path);
+        if (!$archive->create($files_to_add)) {
             error_log("Backup: failed chunk $zip_filename - " . $archive->errorInfo(true));
+            $this->failed[] = $zip_filename;
+            return '';
         }
 
-        error_log("==== End Everneu plugin log ====");
+        $this->file_parts[] = $zip_filename;
+        error_log("Backup: archived chunk $zip_filename (" . count($files_to_add) . " files)");
+        return $zip_filename;
     }
 
     /**
-     * Archives wp-content root files (not folders, not .sql).
+     * Zips wp-content root files (not folders, not .sql).
      */
-    private function archiveWpContentRootFiles(): void {
-        error_log("==== Everneu plugin log ====");
-        error_log("==== AutoBackupMaster archiveWpContentRootFiles ====");
-
-        if (in_array('wp-content_root.zip', $this->file_parts, true)) return;
-
+    private function archiveWpContentRootFiles(): string {
         $root_files = array_filter(glob(WP_CONTENT_DIR . '/*') ?: [], function ($f) {
-            if (!is_file($f)) return false;
-            if (pathinfo($f, PATHINFO_EXTENSION) === 'sql') return false;
-            return true;
+            return is_file($f) && pathinfo($f, PATHINFO_EXTENSION) !== 'sql';
         });
 
-        if (empty($root_files)) return;
+        if (empty($root_files)) return '';
 
         $files_to_add = [];
         foreach ($root_files as $f) {
@@ -345,46 +426,47 @@ class AutoBackupMaster {
             ];
         }
 
-        $archive = new \PclZip($this->tmp_backup_dir . '/wp-content_root.zip');
-        if ($archive->create($files_to_add)) {
-            $this->file_parts[] = 'wp-content_root.zip';
-            error_log("Backup: archived wp-content root files");
+        $path = $this->tmp_backup_dir . '/wp-content_root.zip';
+        @unlink($path);
+
+        $archive = new \PclZip($path);
+        if (!$archive->create($files_to_add)) {
+            error_log("Backup: failed wp-content_root.zip - " . $archive->errorInfo(true));
+            $this->failed[] = 'wp-content_root.zip';
+            return '';
         }
 
-        error_log("==== End Everneu plugin log ====");
+        $this->file_parts[] = 'wp-content_root.zip';
+        error_log("Backup: archived wp-content root files");
+        return 'wp-content_root.zip';
     }
 
     /**
-     * Archives the root files of the site (not wp-content, not service files).
+     * Zips the root files of the site (not wp-content, not service files).
      */
-    private function archiveSiteRootFiles(): void {
-        error_log("==== Everneu plugin log ====");
-        error_log("==== AutoBackupMaster archiveSiteRootFiles ====");
-
-        if (in_array('root_files.zip', $this->file_parts, true)) return;
-
+    private function archiveSiteRootFiles(): string {
         $site_root = rtrim(ABSPATH, '/\\');
 
         $root_files = array_filter(glob($site_root . '/*') ?: [], function ($f) {
-            if (!is_file($f)) return false;
-            $ext = pathinfo($f, PATHINFO_EXTENSION);
-            if (in_array($ext, ['sql', 'log'], true)) return false;
-            return true;
+            return is_file($f) && !in_array(pathinfo($f, PATHINFO_EXTENSION), ['sql', 'log'], true);
         });
 
-        if (empty($root_files)) return;
+        if (empty($root_files)) return '';
 
         $zip = new \ZipArchive();
-        if ($zip->open($this->tmp_backup_dir . '/root_files.zip', \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
-            foreach ($root_files as $f) {
-                $zip->addFile($f, basename($f));
-            }
-            $zip->close();
-            $this->file_parts[] = 'root_files.zip';
-            error_log("Backup: archived site root files");
+        if ($zip->open($this->tmp_backup_dir . '/root_files.zip', \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+            error_log("Backup: failed root_files.zip");
+            $this->failed[] = 'root_files.zip';
+            return '';
         }
+        foreach ($root_files as $f) {
+            $zip->addFile($f, basename($f));
+        }
+        $zip->close();
 
-        error_log("==== End Everneu plugin log ====");
+        $this->file_parts[] = 'root_files.zip';
+        error_log("Backup: archived site root files");
+        return 'root_files.zip';
     }
 
     /**
@@ -399,6 +481,7 @@ class AutoBackupMaster {
             json_encode([
                 'db'         => $this->db_parts,
                 'files'      => $this->file_parts,
+                'failed'     => $this->failed,
                 'wp_version' => get_bloginfo('version'),
                 'created_at' => date('Y-m-d H:i:s'),
             ], JSON_PRETTY_PRINT)
@@ -420,8 +503,10 @@ class AutoBackupMaster {
         error_log("==== Everneu plugin log ====");
         error_log("==== AutoBackupMaster initBackup ====");
 
-        $site_name = $_SERVER['HTTP_HOST'];
+        $site_name = self::getSiteHost();
         $site_slug = str_replace(['.', ' ', ':'], ['_', '_', '-'], $site_name);
+
+        self::removeLegacyDir();
 
         $active_state = get_option(self::STATE_OPTION, []);
         $active_dir   = $active_state['tmp_backup_dir'] ?? '';
@@ -448,10 +533,14 @@ class AutoBackupMaster {
             }
         }
 
-        $this->backup_name    = $site_name . date('_Y-m-d_H-i-s');
-        $this->tmp_backup_dir = wp_upload_dir()['basedir'] . '/' . str_replace(
-                ['.', ' ', ':'], ['_', '_', '-'], $this->backup_name
-            );
+        $this->backup_name = $site_name . date('_Y-m-d_H-i-s');
+
+        // The temp dir is inside uploads and reachable over HTTP, so its name
+        // gets a random part: the dump inside must not be guessable by URL.
+        $this->tmp_backup_dir = wp_upload_dir()['basedir'] . '/'
+            . str_replace(['.', ' ', ':'], ['_', '_', '-'], $this->backup_name)
+            . '_' . wp_generate_password(24, false, false);
+        $this->dump = null;
 
         // Use 0777 to ensure cron-triggered PHP processes (which may run under
         // a different system user than the web request) can write to this dir.
@@ -461,6 +550,9 @@ class AutoBackupMaster {
             return false;
         }
 
+        // Prevent directory listing
+        @file_put_contents($this->tmp_backup_dir . '/index.php', "<?php\n// Silence is golden.\n");
+
         $this->saveState();
         error_log("Backup step 1 done: tmp dir created at {$this->tmp_backup_dir}");
         error_log("==== End Everneu plugin log ====");
@@ -468,21 +560,21 @@ class AutoBackupMaster {
     }
 
     /**
-     * Step 2: Create SQL dump.
+     * Step 2: Write the SQL dump into db_backup.sql.gz, one time-limited part per call.
+     * Returns 'continue', 'done' or 'error'.
      */
-    public function stepDumpDb(): bool {
+    public function stepDumpDb(): string {
         error_log("==== Everneu plugin log ====");
         error_log("==== AutoBackupMaster stepDumpDb ====");
 
         if (empty($this->tmp_backup_dir)) {
             error_log("Backup stepDumpDb: no state found");
             error_log("==== End Everneu plugin log ====");
-            return false;
+            return 'error';
         }
 
         // On distributed filesystems (e.g. WP Engine NAS) the directory created
         // in step 1 may not yet be visible on the node handling this cron request.
-        // Wait up to 5 seconds for it to appear.
         $attempts = 0;
         while (!is_dir($this->tmp_backup_dir) && $attempts < 5) {
             sleep(1);
@@ -490,271 +582,187 @@ class AutoBackupMaster {
             error_log("Backup stepDumpDb: waiting for tmp dir, attempt $attempts - {$this->tmp_backup_dir}");
         }
 
-        if (!is_dir($this->tmp_backup_dir)) {
-            error_log("Backup stepDumpDb: tmp dir not found after waiting - {$this->tmp_backup_dir}");
+        if (!is_dir($this->tmp_backup_dir) || !is_writable($this->tmp_backup_dir)) {
+            error_log("Backup stepDumpDb: tmp dir missing or not writable - {$this->tmp_backup_dir}");
             error_log("==== End Everneu plugin log ====");
-            return false;
+            return 'error';
         }
 
-        if (!is_writable($this->tmp_backup_dir)) {
-            error_log("Backup stepDumpDb: tmp dir not writable, trying chmod - {$this->tmp_backup_dir}");
-            chmod($this->tmp_backup_dir, 0777);
-            if (!is_writable($this->tmp_backup_dir)) {
-                error_log("Backup stepDumpDb: chmod failed, giving up - {$this->tmp_backup_dir}");
+        $database = new MySql();
+        $file     = $this->tmp_backup_dir . '/' . self::DB_FILENAME;
+
+        if (empty($this->dump)) {
+            @unlink($file);
+            $this->dump = $database->init_state($file);
+
+            if (empty($this->dump['tables'])) {
+                error_log("Backup stepDumpDb: no tables found");
                 error_log("==== End Everneu plugin log ====");
-                return false;
+                return 'error';
             }
-            error_log("Backup stepDumpDb: chmod to 0777 succeeded");
+            error_log('Backup stepDumpDb: starting dump of ' . count($this->dump['tables']) . ' tables');
         }
 
-        foreach (glob($this->tmp_backup_dir . '/*.sql') ?: [] as $old_sql) {
-            @unlink($old_sql);
-            error_log("Backup stepDumpDb: removed stale sql - $old_sql");
-        }
+        $this->dump = $database->dump_step($this->dump, microtime(true) + self::DUMP_STEP_SECONDS);
 
-        $database   = new MySql();
-        $all_tables = $database->get_tables();
-
-        global $wpdb;
-        $valid_tables = [];
-        foreach ($all_tables as $table) {
-            $check = $wpdb->get_results("DESCRIBE `$table`");
-            if (!empty($check)) {
-                $valid_tables[] = $table;
-            } else {
-                error_log("Backup stepDumpDb: skipping broken table/view - $table");
-            }
-        }
-
-        if (empty($valid_tables)) {
-            error_log("Backup stepDumpDb: no valid tables found");
+        if (!empty($database->errors)) {
+            error_log('Backup stepDumpDb: dump failed - ' . implode('; ', $database->errors));
+            $this->saveState();
             error_log("==== End Everneu plugin log ====");
-            return false;
+            return 'error';
         }
 
-        $result = $database->db_backup($valid_tables, $this->tmp_backup_dir);
+        $this->saveState();
 
-        if ($result === false) {
-            error_log("Backup stepDumpDb: dump failed"
-                . " — dir=" . $this->tmp_backup_dir
-                . " writable=" . (is_writable($this->tmp_backup_dir) ? 'yes' : 'no')
-                . " errors=" . print_r($database->errors, true));
+        $progress = $this->dump['table_index'] . '/' . count($this->dump['tables']) . ' tables, '
+            . $this->dump['rows'] . ' rows, ' . size_format((int) @filesize($file), 1);
+
+        if ($this->dump['done']) {
+            error_log("Backup step 2 done: dump complete ($progress)");
             error_log("==== End Everneu plugin log ====");
-            return false;
+            return 'done';
         }
 
-        error_log("Backup step 2 done: SQL dump created - $result");
+        error_log("Backup stepDumpDb: in progress ($progress)");
         error_log("==== End Everneu plugin log ====");
-        return true;
+        return 'continue';
     }
 
     /**
-     * Step 3: Archive the SQL dump into db_backup.zip.
+     * Step 3: The dump is already compressed - just register it for upload.
      */
     public function stepArchiveDb(): bool {
         error_log("==== Everneu plugin log ====");
         error_log("==== AutoBackupMaster stepArchiveDb ====");
 
-        if (empty($this->tmp_backup_dir)) {
-            error_log("Backup stepArchiveDb: no state found, cannot proceed");
+        $file = $this->tmp_backup_dir . '/' . self::DB_FILENAME;
+
+        if (empty($this->tmp_backup_dir) || empty($this->dump['done']) || !is_file($file) || filesize($file) === 0) {
+            error_log("Backup stepArchiveDb: dump file missing or incomplete - $file");
             error_log("==== End Everneu plugin log ====");
             return false;
         }
 
-        $db_dir = $this->tmp_backup_dir . '/db';
-
-        if (!mkdir($db_dir, 0777, true) && !is_dir($db_dir)) {
-            error_log("Backup stepArchiveDb: cannot create db directory");
-            error_log("==== End Everneu plugin log ====");
-            return false;
-        }
-
-        $sql_files = glob($this->tmp_backup_dir . '/*.sql') ?: [];
-
-        if (empty($sql_files)) {
-            error_log("Backup stepArchiveDb: no SQL files found in {$this->tmp_backup_dir}");
-            error_log("==== End Everneu plugin log ====");
-            return false;
-        }
-
-        foreach ($sql_files as $sql_file) {
-            $dest = $db_dir . '/' . basename($sql_file);
-            if (!rename($sql_file, $dest)) {
-                error_log("Backup stepArchiveDb: failed to move $sql_file to $dest");
-            }
-        }
-
-        $sql_in_dir = glob($db_dir . '/*.sql') ?: [];
-
-        if (empty($sql_in_dir)) {
-            error_log("Backup stepArchiveDb: no SQL files found after move, skipping archive");
-            error_log("==== End Everneu plugin log ====");
-            return false;
-        }
-
-        $db_zip       = $this->tmp_backup_dir . '/db_backup.zip';
-        $archive      = new \PclZip($db_zip);
-        $files_to_add = [];
-
-        foreach ($sql_in_dir as $sql_file) {
-            $files_to_add[] = [
-                PCLZIP_ATT_FILE_NAME          => $sql_file,
-                PCLZIP_ATT_FILE_NEW_FULL_NAME => 'db/' . basename($sql_file),
-            ];
-        }
-
-        if (!$archive->create($files_to_add)) {
-            error_log("Backup stepArchiveDb: PclZip error - " . $archive->errorInfo(true));
-            error_log("==== End Everneu plugin log ====");
-            return false;
-        }
-
-        if (!in_array('db_backup.zip', $this->db_parts, true)) {
-            $this->db_parts[] = 'db_backup.zip';
+        if (!in_array(self::DB_FILENAME, $this->db_parts, true)) {
+            $this->db_parts[] = self::DB_FILENAME;
         }
 
         $this->saveState();
-        error_log("Backup step 3 done: db_backup.zip created at $db_zip");
+        error_log("Backup step 3 done: " . self::DB_FILENAME . " ready (" . size_format(filesize($file), 1) . ")");
         error_log("==== End Everneu plugin log ====");
         return true;
     }
 
     /**
-     * Step 5: Upload ONE file per cron call.
-     * Returns 'done', 'continue', or 'error'.
+     * Gets a Dropbox access token and, once per backup, creates the folders.
+     * Returns [DropboxAPI, access_token] or null.
      */
-    public function stepUploadNextFile(): string {
-        error_log("==== Everneu plugin log ====");
-        error_log("==== AutoBackupMaster stepUploadNextFile ====");
-
-        if (empty($this->tmp_backup_dir)) {
-            error_log("Backup stepUploadNextFile: no state found");
-            error_log("==== End Everneu plugin log ====");
-            return 'error';
-        }
-
-        $site_name = $_SERVER['HTTP_HOST'];
-        $site_url  = get_home_url();
-
+    private function connectDropbox(): ?array {
         $dropbox_settings = get_option('ev_dropbox_settings');
-        if (empty($dropbox_settings)) {
-            error_log("Backup stepUploadNextFile: Dropbox settings not configured");
-            error_log("==== End Everneu plugin log ====");
-            return 'error';
-        }
-
         if (is_string($dropbox_settings)) {
             $dropbox_settings = json_decode($dropbox_settings, true);
         }
 
         if (empty($dropbox_settings['refresh_token'])) {
-            error_log("Backup stepUploadNextFile: missing credentials");
-            error_log("==== End Everneu plugin log ====");
-            return 'error';
+            error_log("Backup: Dropbox settings not configured");
+            return null;
         }
 
-        $refresh_token = Encryption::decrypt($dropbox_settings['refresh_token']);
-        $app_key       = Encryption::decrypt($dropbox_settings['app_key']);
-        $app_secret    = Encryption::decrypt($dropbox_settings['app_secret']);
-        $access_code   = Encryption::decrypt($dropbox_settings['access_code']);
-
-        $drops        = new DropboxAPI($app_key, $app_secret, $access_code);
-        $access_token = $drops->curlRefreshToken($refresh_token);
+        $drops = new DropboxAPI(
+            Encryption::decrypt($dropbox_settings['app_key']),
+            Encryption::decrypt($dropbox_settings['app_secret']),
+            Encryption::decrypt($dropbox_settings['access_code'])
+        );
+        $access_token = $drops->curlRefreshToken(Encryption::decrypt($dropbox_settings['refresh_token']));
 
         if (!$access_token) {
-            error_log("Backup stepUploadNextFile: failed to get Dropbox access token");
-            error_log("==== End Everneu plugin log ====");
-            return 'error';
+            error_log("Backup: failed to get Dropbox access token");
+            return null;
         }
 
-        $full_backup_path = $site_name . '/' . $this->backup_name;
-
-        if (($this->upload_index ?? 0) === 0) {
+        if (!$this->dropbox_ready) {
+            $site_name = self::getSiteHost();
             if (!$drops->GetListFolder($access_token, $site_name)) {
                 $drops->CreateFolder($access_token, $site_name);
             }
-            $drops->CreateFolder($access_token, $full_backup_path);
-        }
-
-        $all_parts = array_merge($this->db_parts, $this->file_parts, ['metadata.json']);
-        $index     = $this->upload_index ?? 0;
-
-        if ($index >= count($all_parts)) {
-            error_log("Backup step 5: all files uploaded, getting Dropbox link");
-
-            $dropbox_path = '/Secondary Backups/' . $site_name;
-            $linkData     = $drops->getOrCreateSharedLinkForFolder($access_token, $dropbox_path);
-
-            error_log("Backup step 5: linkData = " . var_export($linkData, true));
-
-            if ($linkData !== false) {
-                $sitemap_file = EVN_DIR . 'includes/class/Admin/Settings/SiteMap/SiteMap.php';
-                if (file_exists($sitemap_file)) {
-                    require_once $sitemap_file;
-                }
-
-                if (function_exists('sendtoGoogleUrls')) {
-                    sendtoGoogleUrls($site_url, $linkData);
-                    error_log("Backup step 5: sendtoGoogleUrls called successfully");
-                } else {
-                    error_log("Backup step 5: sendtoGoogleUrls still not found after require - $sitemap_file");
-                }
-            } else {
-                error_log("Backup step 5: linkData is false - Dropbox link failed");
-            }
-
-            error_log("Backup step 5 done: all files uploaded");
-            error_log("==== End Everneu plugin log ====");
-            return 'done';
-        }
-
-        $part       = $all_parts[$index];
-        $local_path = $this->tmp_backup_dir . '/' . $part;
-
-        if (!file_exists($local_path)) {
-            error_log("Backup stepUploadNextFile: file not found, skipping - $local_path");
-            $this->upload_index = $index + 1;
+            $drops->CreateFolder($access_token, $site_name . '/' . $this->backup_name);
+            $this->dropbox_ready = true;
             $this->saveState();
-            error_log("==== End Everneu plugin log ====");
-            return 'continue';
+        }
+
+        return [$drops, $access_token];
+    }
+
+    /**
+     * Uploads one file from the temp dir. Returns 'ok', 'missing' or 'retry'.
+     */
+    private function uploadFile(DropboxAPI $drops, string $access_token, string $name): string {
+        $local_path = $this->tmp_backup_dir . '/' . $name;
+
+        if (!is_file($local_path)) {
+            error_log("Backup uploadFile: file not found, skipping - $local_path");
+            return 'missing';
         }
 
         $size = filesize($local_path);
         $fp   = fopen($local_path, 'rb');
-
         if (!$fp || $size === false) {
-            error_log("Backup stepUploadNextFile: cannot open - $local_path");
-            $this->upload_index = $index + 1;
-            $this->saveState();
-            error_log("==== End Everneu plugin log ====");
-            return 'continue';
+            error_log("Backup uploadFile: cannot open - $local_path");
+            return 'retry';
         }
 
-        try {
-            if ($size > self::LARGE_FILE_THRESHOLD) {
-                error_log("Backup stepUploadNextFile: large file ({$size} bytes), using chunked upload - $part");
-                $response = $drops->SendLargeFile($access_token, $full_backup_path . '/' . $part, $fp, $size);
-            } else {
-                $response = $drops->SendFile($access_token, $full_backup_path . '/' . $part, $fp, $size);
-            }
+        $remote = self::getSiteHost() . '/' . $this->backup_name . '/' . $name;
 
-            $decoded = json_decode($response, true);
-            if (empty($decoded['id']) && empty($decoded['name'])) {
-                error_log("Backup stepUploadNextFile: upload not confirmed for $part - response: " . $response);
-            } else {
-                error_log("Backup stepUploadNextFile: uploaded $part");
-            }
+        try {
+            $response = $size > self::LARGE_FILE_THRESHOLD
+                ? $drops->SendLargeFile($access_token, $remote, $fp, $size)
+                : $drops->SendFile($access_token, $remote, $fp, $size);
         } catch (\Throwable $e) {
-            error_log("Backup stepUploadNextFile: error on $part - " . $e->getMessage());
+            error_log("Backup uploadFile: error on $name - " . $e->getMessage());
+            $response = false;
         } finally {
             if (is_resource($fp)) fclose($fp);
         }
 
-        $this->upload_index = $index + 1;
-        $this->saveState();
+        $decoded = is_string($response) ? json_decode($response, true) : null;
+        if (empty($decoded['id']) && empty($decoded['name'])) {
+            error_log("Backup uploadFile: upload not confirmed for $name - response: " . var_export($response, true));
+            return 'retry';
+        }
 
-        error_log("==== End Everneu plugin log ====");
-        return 'continue';
+        $this->uploaded[] = $name;
+        error_log("Backup uploadFile: uploaded $name (" . size_format($size, 1) . ")");
+        return 'ok';
+    }
+
+    /**
+     * Sends the Dropbox folder link to the backups report (Google Sheets).
+     */
+    private function reportDropboxLink(DropboxAPI $drops, string $access_token): void {
+        $linkData = $drops->getOrCreateSharedLinkForFolder($access_token, '/Secondary Backups/' . self::getSiteHost());
+
+        if ($linkData === false) {
+            error_log("Backup: Dropbox link failed, report not sent");
+            return;
+        }
+
+        if (\EVN\Cron\BackupCronHandler::isTestRun()) {
+            // Test backups must not appear in the production backups report
+            error_log("Backup: test mode, report (sendtoGoogleUrls) skipped");
+            return;
+        }
+
+        $sitemap_file = EVN_DIR . 'includes/class/Admin/Settings/SiteMap/SiteMap.php';
+        if (file_exists($sitemap_file)) {
+            require_once $sitemap_file;
+        }
+
+        if (function_exists('sendtoGoogleUrls')) {
+            sendtoGoogleUrls(get_home_url(), $linkData);
+            error_log("Backup: sendtoGoogleUrls called successfully");
+        } else {
+            error_log("Backup: sendtoGoogleUrls not found - $sitemap_file");
+        }
     }
 
     /**
@@ -777,6 +785,37 @@ class AutoBackupMaster {
     // -------------------------------------------------------------------------
     // Helper methods
     // -------------------------------------------------------------------------
+
+    /**
+     * Host used for the Dropbox folder and temp dir names.
+     * Same value as before (HTTP_HOST), with a fallback for WP-CLI.
+     */
+    public static function getSiteHost(): string {
+        $host = $_SERVER['HTTP_HOST'] ?? '';
+        if ($host === '') {
+            $host = (string) parse_url(home_url(), PHP_URL_HOST);
+        }
+        return strtolower($host);
+    }
+
+    /**
+     * Removes the empty uploads/backups folder created by old plugin versions.
+     * A non-empty folder is left alone and reported in the log.
+     */
+    public static function removeLegacyDir(): void {
+        $dir = wp_upload_dir(null, false)['basedir'] . '/' . self::LEGACY_DIR;
+        if (!is_dir($dir)) {
+            return;
+        }
+
+        $contents = array_diff(scandir($dir) ?: [], ['.', '..']);
+        if (empty($contents)) {
+            @rmdir($dir);
+            error_log("Backup: removed empty legacy dir - $dir");
+        } else {
+            error_log("Backup: legacy dir is not empty, left as is - $dir (" . count($contents) . " items)");
+        }
+    }
 
     /**
      * Recursively collect all files in a directory.

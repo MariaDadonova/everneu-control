@@ -1,9 +1,5 @@
 <?php
 
-ini_set('error_reporting', E_ALL);
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
-
 
 class DropboxAPI
 {
@@ -113,9 +109,6 @@ class DropboxAPI
 
         curl_setopt($ch, CURLOPT_URL, "https://api.dropboxapi.com/2/files/list_folder");
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_CAINFO, "cacert.pem");
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 0);
         //curl_setopt($ch, CURLOPT_POSTFIELDS, "{\"path\":\"/Apps\"}");
         curl_setopt($ch, CURLOPT_POSTFIELDS, "{\"path\":\"$folder_path\"}");
         curl_setopt($ch, CURLOPT_POST, 1);
@@ -208,7 +201,7 @@ class DropboxAPI
 
         $cheaders = array('Authorization: Bearer '.$access_token,
             'Content-Type: application/octet-stream',
-            'Dropbox-API-Arg: {"path":"' . $folder_path . '", "mode":"add", "autorename":true, "mute":false}');
+            'Dropbox-API-Arg: {"path":"' . $folder_path . '", "mode":"overwrite", "autorename":false, "mute":false}');
 
         $ch = curl_init('https://content.dropboxapi.com/2/files/upload');
         curl_setopt($ch, CURLOPT_HTTPHEADER, $cheaders);
@@ -239,7 +232,7 @@ class DropboxAPI
             array(
                 'name' => substr($name, strpos($name, '/') + 1 ),
                 'size' => $size,
-                'date' => date('Y-m-d h:i:s'),
+                'date' => date('Y-m-d H:i:s'),
                 'path' => $folder_path,
             )
         );
@@ -295,8 +288,9 @@ class DropboxAPI
                         ],
                         "commit" => [
                             "path" => "/Secondary Backups/" . $name,
-                            "mode" => "add",
-                            "autorename" => true,
+                            // overwrite: a retry after a killed request replaces the file instead of adding "name (1).zip"
+                            "mode" => "overwrite",
+                            "autorename" => false,
                             "mute" => false
                         ]
                     ]);
@@ -356,7 +350,7 @@ class DropboxAPI
             [
                 'name' => substr($name, strpos($name, '/') + 1),
                 'size' => $size,
-                'date' => date('Y-m-d h:i:s'),
+                'date' => date('Y-m-d H:i:s'),
                 'path' => "/Secondary Backups/" . $name,
             ]
         );
