@@ -18,6 +18,11 @@ namespace EVN\Admin\Settings\HiddenFieldCapture;
  *    {embed_url} from window.location.href, {referer} from document.referrer.
  *    An empty referrer stays empty instead of keeping a stale value.
  *
+ *  Fields are detected in two ways:
+ *  - default value exactly {embed_url} or {referer};
+ *  - legacy setup (Kazbek's snippet): "Allow field to be populated dynamically"
+ *    with Parameter Name ev-gf-embed-url or ev-gf-referer.
+ *
  *  Settings (option ev_hidden_field_capture):
  *  - enabled:        site-wide on/off, on by default
  *  - disabled_forms: ids of forms where capture is off. Storing the disabled
@@ -33,6 +38,12 @@ class HiddenFieldCapture
     const TAGS = [
         'embed_url' => 'evn-hfc-embed_url',
         'referer'   => 'evn-hfc-referer',
+    ];
+
+    // Legacy Parameter Names (dynamic population) => merge tag they stand for
+    const PARAM_NAMES = [
+        'ev-gf-embed-url' => 'embed_url',
+        'ev-gf-referer'   => 'referer',
     ];
 
     const NONCE = 'evn_hfc_save';
@@ -121,6 +132,12 @@ class HiddenFieldCapture
             if ($default === '{' . $tag . '}') {
                 return $tag;
             }
+        }
+
+        // Legacy setup: detected by the dynamic population Parameter Name
+        $param = trim((string) ($field->inputName ?? ''));
+        if ($param !== '' && isset(self::PARAM_NAMES[$param])) {
+            return self::PARAM_NAMES[$param];
         }
 
         return null;
@@ -225,7 +242,11 @@ class HiddenFieldCapture
                             <?php
                             if ($fields) {
                                 foreach ($fields as $f) {
-                                    echo esc_html($f['label']) . ' <code>{' . esc_html($f['tag']) . '}</code><br>';
+                                    echo esc_html($f['label']) . ' <code>{' . esc_html($f['tag']) . '}</code>';
+                                    if ($f['legacy']) {
+                                        echo ' <small title="Detected by Parameter Name (legacy setup)">(param ' . esc_html($f['param']) . ')</small>';
+                                    }
+                                    echo '<br>';
                                 }
                             } else {
                                 echo '&mdash;';
@@ -257,9 +278,12 @@ class HiddenFieldCapture
         foreach ($form['fields'] ?? [] as $field) {
             $tag = self::get_capture_tag($field);
             if ($tag) {
+                $param = trim((string) ($field->inputName ?? ''));
                 $result[] = [
-                    'label' => (string) ($field->label ?? ('Field ' . ($field->id ?? ''))),
-                    'tag'   => $tag,
+                    'label'  => (string) ($field->label ?? ('Field ' . ($field->id ?? ''))),
+                    'tag'    => $tag,
+                    'legacy' => trim((string) ($field->defaultValue ?? '')) !== '{' . $tag . '}' && isset(self::PARAM_NAMES[$param]),
+                    'param'  => $param,
                 ];
             }
         }
