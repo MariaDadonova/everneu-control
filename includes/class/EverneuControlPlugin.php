@@ -88,6 +88,10 @@ class EverneuControlPlugin
         require_once EVN_DIR . 'includes/class/Admin/Settings/FormsReport/GravityFormsReport.php';
         new Admin\Settings\FormsReport\GravityFormsReport();
 
+        /* Hidden Field Capture (Gravity Forms {embed_url} / {referer} filled in the browser) */
+        require_once EVN_DIR . 'includes/class/Admin/Settings/HiddenFieldCapture/HiddenFieldCapture.php';
+        new Admin\Settings\HiddenFieldCapture\HiddenFieldCapture();
+
         /* Simple History settings */
         require_once EVN_DIR . 'includes/class/Admin/Settings/SimpleHistory/SimpleHistoryExtendTimeRange.php';
         new Admin\Settings\SimpleHistory\SimpleHistoryExtendTimeRange();
