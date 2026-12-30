@@ -4,7 +4,7 @@
 Plugin Name: Everneu Control
 Plugin URI: https://github.com/MariaDadonova/everneu-control
 Description: Proprietary Everneu toolkit powering development workflow, site optimizations, and ongoing maintenance for your website.
-Version: 0.0.42
+Version: 0.0.43
 Author: Everneu
 Author URI: http://everneu.wpengine.com
 License: A "Slug" license name e.g. GPL2
@@ -58,6 +58,7 @@ function ec_install(){
     //Connecting upgrade.php , which contains the dbDelta() function – it safely creates/updates tables.
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
     dbDelta($sql);
+
 }
 register_activation_hook(__FILE__, 'ec_install');
 

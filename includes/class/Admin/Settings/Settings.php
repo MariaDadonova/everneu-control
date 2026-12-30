@@ -45,6 +45,8 @@ class Settings
         require_once __DIR__ . '/SimpleHistory/SimpleHistoryExtendTimeRange.php';
         require_once __DIR__ . '/GoogleAPIKey/KeyForm.php';
         require_once __DIR__ . '/EmailSending/PreventEmailSending.php';
+        require_once __DIR__ . '/FormsReport/GravityFormsReport.php';
+        require_once __DIR__ . '/HiddenFieldCapture/HiddenFieldCapture.php';
         wp_enqueue_style( 'evn-client-style', EVN_URL . 'assets/css/settings_tabs_styles.css' );
         ?>
 
@@ -58,7 +60,7 @@ class Settings
                 <input id="svg" type="radio" name="tabs" checked>
                 <label for="svg">Advanced</label>
                 <input id="forms-report" type="radio" name="tabs">
-                <label for="forms-report">Forms Report</label>
+                <label for="forms-report">Forms</label>
                 <input id="simple-history" type="radio" name="tabs">
                 <label for="simple-history">Simple History</label>
                 <input id="github" type="radio" name="tabs">
@@ -85,9 +87,16 @@ class Settings
                         ?></p>
                 </section>
                 <section id="content-forms-report">
-                    <p><?php
-                        FormsReport\GravityFormsReport::gravity_forms_report_ui();
-                        ?></p>
+                    <h2 class="nav-tab-wrapper evn-forms-subtabs">
+                        <a href="#forms-report" class="nav-tab nav-tab-active" data-subtab="evn-subtab-report">Forms Report</a>
+                        <a href="#hfc" class="nav-tab" data-subtab="evn-subtab-hfc">Hidden Field Capture</a>
+                    </h2>
+                    <div id="evn-subtab-report" class="evn-forms-subtab">
+                        <?php FormsReport\GravityFormsReport::gravity_forms_report_ui(); ?>
+                    </div>
+                    <div id="evn-subtab-hfc" class="evn-forms-subtab" style="display: none;">
+                        <?php HiddenFieldCapture\HiddenFieldCapture::display_ui(); ?>
+                    </div>
                 </section>
                 <section id="content-simple-history">
                     <p><?php
@@ -109,6 +118,33 @@ class Settings
                 </section>
             </div>
         </div>
+
+        <script>
+            (function () {
+                function showSubtab(id) {
+                    document.querySelectorAll('.evn-forms-subtab').forEach(function (el) {
+                        el.style.display = (el.id === id) ? '' : 'none';
+                    });
+                    document.querySelectorAll('.evn-forms-subtabs .nav-tab').forEach(function (el) {
+                        el.classList.toggle('nav-tab-active', el.dataset.subtab === id);
+                    });
+                }
+
+                document.querySelectorAll('.evn-forms-subtabs .nav-tab').forEach(function (tab) {
+                    tab.addEventListener('click', function (e) {
+                        e.preventDefault();
+                        showSubtab(tab.dataset.subtab);
+                        history.replaceState(null, '', tab.getAttribute('href'));
+                    });
+                });
+
+                // Open Forms tab / sub-tab after saving or via a direct link
+                if (location.hash === '#hfc' || location.hash === '#forms-report') {
+                    document.getElementById('forms-report').checked = true;
+                    showSubtab(location.hash === '#hfc' ? 'evn-subtab-hfc' : 'evn-subtab-report');
+                }
+            })();
+        </script>
 
         <?php
 
